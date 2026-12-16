@@ -6,6 +6,7 @@
   const currentTitle = '.playbackSoundBadge__titleLink';
   const queueScroller = '.queue.m-visible .queue__scrollableInner';
   const queueItem = '.queue__itemWrapper:not(.queue__fallback)';
+  const nativeQueueRowHeight = 56;
   const playlistPattern = /^\/[^/]+\/sets\/[^/]+(?:\/s-[^/]+)?\/?$/;
   const find = (selector, root = document) => root.querySelector(selector);
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -150,35 +151,60 @@
     if (!find('.queue.m-visible')) find('.playbackSoundBadge__showQueue')?.click();
   }
 
+  function activeQueueRow(holder, path) {
+    const active = find('.queueItemView.m-active', holder)?.closest(queueItem);
+    if (active) return active;
+    return Array.from(holder.querySelectorAll(queueItem))
+      .find(row => trackPath(find('a.sc-link-primary', row)) === path);
+  }
+
   function hasNoUpcomingTracks(path) {
     const scroller = find(queueScroller);
-    if (!scroller) return false;
-    const end = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    if (scroller.scrollTop < end - 1) {
-      scroller.scrollTop = end;
-      return false;
+    if (!scroller || currentPath() !== path) return false;
+    const holder = find('.queue__itemsHeight', scroller);
+    if (!holder) return false;
+    const listBounds = holder.getBoundingClientRect();
+    const footer = find('.queue__fallback', holder)?.getBoundingClientRect();
+    const footerInList = footer?.height > 0 && footer.top >= listBounds.top - 1 &&
+      footer.bottom <= listBounds.bottom + 1;
+    const active = activeQueueRow(holder, path);
+    if (active) {
+      const bounds = active.getBoundingClientRect();
+      const endOfTracks = footerInList ? footer.top : listBounds.bottom;
+      if (bounds.height > 0 && Math.abs(bounds.bottom - endOfTracks) < 2) return true;
     }
 
-    // At the end of the virtual list, any row below the active one is still upcoming.
-    const active = find('.queueItemView.m-active', scroller)?.closest(queueItem);
-    if (!active || trackPath(find('a.sc-link-primary', active)) !== path) return false;
-    const activeTop = active.getBoundingClientRect().top;
-    return Array.from(scroller.querySelectorAll(queueItem))
-      .every(item => item.getBoundingClientRect().top <= activeTop);
+    // The browser can retain the scroll range of the old queue after Clear.
+    // The list height then reflects the new queue while the footer still has
+    // an old transform. One row plus the footer means there is no upcoming track.
+    if (footer?.height > 0 && Math.abs(listBounds.height - footer.height - nativeQueueRowHeight) < 2) {
+      scroller.scrollTop = 0;
+      return true;
+    }
+
+    const actualEnd = footerInList ? footer.bottom - listBounds.top : listBounds.height;
+    const tailTop = Math.max(0, actualEnd - Math.max(scroller.clientHeight, nativeQueueRowHeight * 2));
+    if (Math.abs(scroller.scrollTop - tailTop) > 1) scroller.scrollTop = tailTop;
+    return false;
   }
 
   async function clearNativeQueue(first, signal) {
-    openNativeQueue();
     try {
       const clearSelector = '.queue.m-visible .queue__clear';
       for (const timeout of [2500, 4000]) {
+        openNativeQueue();
         const clear = await until(() => find(queueScroller) && find(clearSelector), 2500, signal);
         if (!clear) throw new Error('Не удалось открыть штатную очередь Next up.');
         clear.click();
+        await delay(120);
+        const scroller = find(queueScroller);
+        if (scroller) scroller.scrollTop = 0;
         if (await until(() => hasNoUpcomingTracks(first.path), timeout, signal)) {
           pause();
           return find(queueScroller)?.scrollTop;
         }
+        find('.queue.m-visible .queue__hide')?.click();
+        await delay(120);
       }
       throw new Error('SoundCloud оставил старые треки в Next up или не показал текущий трек после очистки.');
     } finally {
@@ -244,14 +270,12 @@
       if (clearedScrollTop !== undefined) scroller.scrollTop = clearedScrollTop;
       const holder = find('.queue__itemsHeight', scroller);
       if (!holder) throw new Error('SoundCloud изменил разметку очереди Next up.');
-      const active = await until(() => find('.queueItemView.m-active', holder)?.closest(queueItem), 2500, signal);
-      if (!active) throw new Error('SoundCloud не показал текущий трек в Next up.');
+      const active = await until(() => currentPath() === tracks[0].path &&
+        activeQueueRow(holder, tracks[0].path), 2500, signal);
+      if (!active) throw new Error('SoundCloud не показал выбранный текущий трек в Next up.');
       let cursor = readQueueRow(active, holder.getBoundingClientRect().top);
-      if (cursor.path !== tracks[0].path) {
-        throw new Error('SoundCloud сменил текущий трек во время сборки очереди.');
-      }
       start = cursor.top;
-      const paths = [cursor.path];
+      const paths = [tracks[0].path];
       while (true) {
         signal();
         show(controls, `Проверка Next up · прочитано ${paths.length}`, paths.length, tracks.length);
@@ -280,11 +304,12 @@
     const order = [first, ...remaining];
     let actual;
     for (const pace of [55, 110]) {
-      if (actual) show(controls, 'SoundCloud изменил очередь. Повторно собираю тот же порядок…');
+      const label = actual ? 'Повторная сборка Next up' : 'Сборка Next up';
+      show(controls, `${label}…`);
       const clearedScrollTop = await clearNativeQueue(first, signal);
       for (const [index, track] of remaining.entries()) {
         if (index % 10 === 0) {
-          show(controls, `Сборка Next up · ${index + 1} из ${queue.length}`, index + 1, queue.length);
+          show(controls, `${label} · ${index + 1} из ${queue.length}`, index + 1, queue.length);
         }
         await append(track, pace, signal);
       }

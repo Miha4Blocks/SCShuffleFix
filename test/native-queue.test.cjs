@@ -16,7 +16,7 @@ function loadContent(runtime) {
 
 function fixture(paths, activeIndex, {
   clearAfter = Infinity, keepHistory = false, ignoreFirstClear = false,
-  variableHeight = false, footerHeight = 0, shouldAppend = () => true
+  variableHeight = false, footerHeight = 0, staleQueueHeight = 0, badgePath, shouldAppend = () => true
 } = {}) {
   const rowHeight = index => variableHeight && index % 5 === 0 ? 72 : 56;
   const rowTop = index => Array.from({ length: index }, (_, offset) => rowHeight(offset))
@@ -25,12 +25,15 @@ function fixture(paths, activeIndex, {
   let elapsed = 0;
   let clearedAt = Infinity;
   let clearClicks = 0;
+  let clearCommitted = false;
   let paused = false;
   let scrollTop = rowTop(activeIndex);
   let paintedScrollTop = scrollTop;
   const scroller = {
-    clientHeight: 448,
-    get scrollHeight() { return Math.max(this.clientHeight, rowTop(paths.length) + footerHeight); },
+    get clientHeight() { return clearCommitted && staleQueueHeight ? 136 : 448; },
+    get scrollHeight() {
+      return Math.max(this.clientHeight, rowTop(paths.length) + footerHeight, clearCommitted ? staleQueueHeight : 0);
+    },
     get scrollTop() { return Math.min(scrollTop, this.scrollHeight - this.clientHeight); },
     set scrollTop(value) { scrollTop = value; },
     querySelector(selector) {
@@ -54,7 +57,7 @@ function fixture(paths, activeIndex, {
           offsetHeight: height,
           getBoundingClientRect() {
             const top = 100 + offset - scroller.scrollTop;
-            return { top, bottom: top + height };
+            return { top, bottom: top + height, height };
           },
           querySelector: () => ({ pathname })
         };
@@ -65,8 +68,9 @@ function fixture(paths, activeIndex, {
     },
     querySelector(selector) {
       if (selector === '.queue__fallback' && footerHeight) {
-        const { bottom } = this.getBoundingClientRect();
-        return { getBoundingClientRect: () => ({ top: bottom - footerHeight, bottom }) };
+        const bounds = this.getBoundingClientRect();
+        const bottom = clearCommitted && staleQueueHeight ? bounds.top + staleQueueHeight : bounds.bottom;
+        return { getBoundingClientRect: () => ({ top: bottom - footerHeight, bottom, height: footerHeight }) };
       }
       return selector === activeSelector ? this.querySelectorAll(rowSelector).find(row => row.active) : null;
     }
@@ -87,7 +91,7 @@ function fixture(paths, activeIndex, {
           };
         case '.playControls__play.playing': return { click() { paused = true; } };
         case '.playControls__play': return { click() { paused = false; }, classList: { contains: () => !paused } };
-        case '.playbackSoundBadge__titleLink': return { pathname: paths[activeIndex] };
+        case '.playbackSoundBadge__titleLink': return { pathname: badgePath ?? paths[activeIndex] };
       }
     }
   };
@@ -104,6 +108,8 @@ function fixture(paths, activeIndex, {
           activeIndex = 0;
         }
         clearedAt = Infinity;
+        clearCommitted = true;
+        if (staleQueueHeight) scrollTop = staleQueueHeight - scroller.clientHeight;
       }
       paintedScrollTop = scroller.scrollTop;
       callback();
@@ -179,6 +185,25 @@ test('clear still fails when a previous upcoming track stays in the queue', asyn
   assert.equal(player.clearClicks(), 2);
 });
 
+test('accepts a cleared queue when the active row and playback badge use different links', async () => {
+  const first = { path: '/artist/current' };
+  const player = fixture(['/other-name/same-track', '/artist/old-next'], 0, {
+    badgePath: first.path, clearAfter: 80, footerHeight: 80
+  });
+  await player.clearNativeQueue(first, () => {});
+  const actual = await player.readNativeQueue([first], { status: {}, progress: {} }, () => {});
+  assert.deepEqual(Array.from(actual), [first.path]);
+});
+
+test('clears a queue whose footer and scrollbar still use the old 8461px scroll range', async () => {
+  const first = { path: '/artist/current' };
+  const player = fixture([first.path, '/artist/old-next'], 0, {
+    clearAfter: 80, footerHeight: 80, staleQueueHeight: 8461
+  });
+  assert.equal(await player.clearNativeQueue(first, () => {}), 0);
+  assert.equal(player.clearClicks(), 1);
+});
+
 test('reads 500 tracks in screen order through a virtual queue with history and uneven layout', async () => {
   const tracks = Array.from({ length: 500 }, (_, index) => ({ path: `/artist/track-${index}` }));
   const paths = tracks.map(({ path }) => path);
@@ -188,10 +213,11 @@ test('reads 500 tracks in screen order through a virtual queue with history and 
   assert.deepEqual(Array.from(actual), tracks.map(track => track.path));
 });
 
-test('retries the same queue when SoundCloud drops position 21 on the first attempt', async () => {
+test('retries the same queue when SoundCloud drops several positions on the first attempt', async () => {
+  const dropped = new Set([21, 39, 58].map(number => `/artist/track-${number}`));
   const player = fixture(['/artist/track-1'], 0, {
     clearAfter: 80,
-    shouldAppend: (path, attempt) => attempt > 1 || path !== '/artist/track-21'
+    shouldAppend: (path, attempt) => attempt > 1 || !dropped.has(path)
   });
   const tracks = Array.from({ length: 60 }, (_, index) => player.playlistTrack(`/artist/track-${index + 1}`));
   const added = await player.buildNativeQueue(tracks, { status: {}, progress: {} }, () => {});

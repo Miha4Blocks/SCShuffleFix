@@ -1,0 +1,362 @@
+(() => {
+  const { createQueue } = globalThis.scShuffleQueue;
+  const listSelector = '.listenDetails__trackList .trackList__list';
+  const rowSelector = '.trackList__item';
+  const inlineAdd = '.moreActions__button.addToNextUp';
+  const currentTitle = '.playbackSoundBadge__titleLink';
+  const queueScroller = '.queue.m-visible .queue__scrollableInner';
+  const queueItem = '.queue__itemWrapper:not(.queue__fallback)';
+  const playlistPattern = /^\/[^/]+\/sets\/[^/]+(?:\/s-[^/]+)?\/?$/;
+  const find = (selector, root = document) => root.querySelector(selector);
+  const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+  let busy = false;
+  let panel;
+  let page;
+
+  function make(tag, label, parent) {
+    const element = document.createElement(tag);
+    element.textContent = label;
+    parent.append(element);
+    return element;
+  }
+
+  function mount() {
+    const list = playlistPattern.test(location.pathname) && find(listSelector);
+    if (!list || !find(rowSelector, list)) return;
+    if (panel?.isConnected && page === location.pathname) return;
+    panel?.remove();
+    page = location.pathname;
+    panel = document.createElement('section');
+    panel.className = 'scsf-panel';
+    panel.setAttribute('aria-label', 'ScSF');
+    list.before(panel);
+
+    const buttons = make('div', '', panel);
+    const all = make('button', 'Перемешать весь плейлист', buttons);
+    const recent = make('button', 'Сначала последние 20', buttons);
+    all.type = recent.type = 'button';
+    recent.title = 'Перемешать последние 20 позиций, затем остальные треки';
+    const status = make('p', '', panel);
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    const progress = make('progress', '', panel);
+    progress.setAttribute('aria-label', 'Подготовка очереди');
+    progress.hidden = true;
+    const controls = { buttons: [all, recent], status, progress };
+    all.onclick = () => run(false, controls);
+    recent.onclick = () => run(true, controls);
+  }
+
+  async function until(read, timeout, signal) {
+    const deadline = Date.now() + timeout;
+    do {
+      signal();
+      const value = read();
+      if (value) return value;
+      await delay(45);
+    } while (Date.now() < deadline);
+    return null;
+  }
+
+  function show(controls, text, count, total) {
+    controls.status.textContent = text;
+    controls.progress.hidden = !total;
+    if (total) {
+      controls.progress.max = total;
+      controls.progress.value = count;
+    }
+  }
+
+  function readRows(list) {
+    return Array.from(list.querySelectorAll(rowSelector), row => {
+      const title = find('.trackItem__trackTitle', row);
+      return {
+        row,
+        title: title?.textContent.trim(),
+        path: trackPath(title),
+        playable: Boolean(title?.pathname && find('.trackItem.m-playable .playButton', row))
+      };
+    });
+  }
+
+  function trackPath(link) {
+    // Playlist and queue links may include different access suffixes.
+    return link?.pathname.replace(/(^\/[^/]+\/[^/]+)\/s-[^/]+\/?$/, '$1').replace(/\/$/, '');
+  }
+
+  async function collect(list, controls, signal) {
+    const counter = find('.genericTrackCount__title');
+    const total = Number(counter?.textContent.replace(/[^0-9]/g, ''));
+    if (!Number.isSafeInteger(total) || total < 1) {
+      throw new Error('SoundCloud не показал число треков. Обновите страницу и попробуйте снова.');
+    }
+
+    const scrollX = window.scrollX;
+    const scrollY = window.scrollY;
+    try {
+      let tracks = readRows(list);
+      while (tracks.length < total) {
+        signal();
+        const loaded = tracks.length;
+        show(controls, `Загрузка плейлиста · ${loaded} из ${total}`, loaded, total);
+        const container = list.closest('.trackList');
+        const trigger = find('.loading', container) ?? tracks.at(-1)?.row ?? list;
+        trigger.scrollIntoView({ block: 'center', behavior: 'instant' });
+        const extended = await until(() => {
+          const current = list.querySelectorAll(rowSelector).length;
+          return current > loaded && readRows(list);
+        }, 12_000, signal);
+        if (!extended) break;
+        tracks = extended;
+      }
+
+      // Some rows omit their displayed number. The list itself preserves playlist order.
+      if (tracks.length !== total) {
+        throw new Error(`Счётчик SoundCloud показывает ${total} треков, а загружено ${tracks.length} строк. Обновите страницу и попробуйте снова.`);
+      }
+      return tracks;
+    } finally {
+      if (list.isConnected) window.scrollTo({ left: scrollX, top: scrollY, behavior: 'instant' });
+    }
+  }
+
+  function currentPath() {
+    return trackPath(find(currentTitle));
+  }
+
+  function pause() {
+    find('.playControls__play.playing')?.click();
+  }
+
+  async function selectFirst(queue, signal) {
+    pause();
+    for (const track of queue.slice(0, 5)) {
+      signal();
+      const play = find('.trackItem__play .playButton', track.row);
+      if (!play) continue;
+      if (currentPath() !== track.path) play.click();
+      const selected = await until(() => currentPath() === track.path, 2400, signal);
+      if (selected) {
+        pause();
+        await delay(90);
+        if (currentPath() === track.path) return track;
+      }
+      pause();
+    }
+    throw new Error('SoundCloud не запустил трек. Проверьте, что он воспроизводится вручную в этой вкладке.');
+  }
+
+  function openNativeQueue() {
+    if (!find('.queue.m-visible')) find('.playbackSoundBadge__showQueue')?.click();
+  }
+
+  function hasNoUpcomingTracks(path) {
+    const scroller = find(queueScroller);
+    if (!scroller) return false;
+    const end = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+    if (scroller.scrollTop < end - 1) {
+      scroller.scrollTop = end;
+      return false;
+    }
+
+    // At the end of the virtual list, any row below the active one is still upcoming.
+    const active = find('.queueItemView.m-active', scroller)?.closest(queueItem);
+    if (!active || trackPath(find('a.sc-link-primary', active)) !== path) return false;
+    const activeTop = active.getBoundingClientRect().top;
+    return Array.from(scroller.querySelectorAll(queueItem))
+      .every(item => item.getBoundingClientRect().top <= activeTop);
+  }
+
+  async function clearNativeQueue(first, signal) {
+    openNativeQueue();
+    try {
+      const clearSelector = '.queue.m-visible .queue__clear';
+      for (const timeout of [2500, 4000]) {
+        const clear = await until(() => find(queueScroller) && find(clearSelector), 2500, signal);
+        if (!clear) throw new Error('Не удалось открыть штатную очередь Next up.');
+        clear.click();
+        if (await until(() => hasNoUpcomingTracks(first.path), timeout, signal)) {
+          pause();
+          return find(queueScroller)?.scrollTop;
+        }
+      }
+      throw new Error('SoundCloud оставил старые треки в Next up или не показал текущий трек после очистки.');
+    } finally {
+      find('.queue.m-visible .queue__hide')?.click();
+    }
+  }
+
+  async function append(track, pace, signal) {
+    signal();
+    let add = find('.trackItem .addToNextUp', track.row);
+    if (!add) {
+      const more = find('.trackItem .sc-button-more', track.row);
+      if (!more || !track.row.isConnected) {
+        throw new Error(`SoundCloud не показал меню трека «${track.title}».`);
+      }
+      const existing = new Set(document.querySelectorAll(inlineAdd));
+      more.click();
+      add = await until(() => [...document.querySelectorAll(inlineAdd)]
+        .find(button => !existing.has(button)), 1300, signal);
+      if (!add) throw new Error(`В меню трека «${track.title}» нет пункта Next up.`);
+    }
+    add.click();
+    await delay(pace);
+  }
+
+  function readQueueRow(item, origin) {
+    const bounds = item.getBoundingClientRect();
+    return {
+      path: trackPath(find('a.sc-link-primary', item)),
+      top: bounds.top - origin,
+      bottom: bounds.bottom - origin
+    };
+  }
+
+  function readQueuePage(holder, scroller, cursor) {
+    const bounds = holder.getBoundingClientRect();
+    const rows = Array.from(holder.querySelectorAll(queueItem), item => readQueueRow(item, bounds.top))
+      .sort((left, right) => left.top - right.top);
+    const anchor = rows.findIndex(row => row.path === cursor.path && Math.abs(row.top - cursor.top) < 1);
+    if (anchor < 0) return null;
+
+    // Each read overlaps the previous one at its last track. A separator or a
+    // variable row height must not change the order assigned to the next track.
+    const visibleEnd = scroller.scrollTop + scroller.clientHeight;
+    const next = rows.slice(anchor + 1).filter(row => row.top < visibleEnd);
+    if (next.length) return next;
+    const footer = find('.queue__fallback', holder)?.getBoundingClientRect();
+    const atBottom = visibleEnd >= scroller.scrollHeight - 1;
+    if (atBottom && (cursor.bottom >= bounds.height - 1 ||
+        (footer && footer.top >= bounds.top + cursor.bottom - 1 && footer.bottom >= bounds.bottom - 1))) {
+      return [];
+    }
+    return null;
+  }
+
+  async function readNativeQueue(tracks, controls, signal, clearedScrollTop) {
+    openNativeQueue();
+    let scroller;
+    let start;
+    try {
+      scroller = await until(() => find(queueScroller), 2500, signal);
+      if (!scroller) throw new Error('Не удалось проверить очередь Next up.');
+      if (clearedScrollTop !== undefined) scroller.scrollTop = clearedScrollTop;
+      const holder = find('.queue__itemsHeight', scroller);
+      if (!holder) throw new Error('SoundCloud изменил разметку очереди Next up.');
+      const active = await until(() => find('.queueItemView.m-active', holder)?.closest(queueItem), 2500, signal);
+      if (!active) throw new Error('SoundCloud не показал текущий трек в Next up.');
+      let cursor = readQueueRow(active, holder.getBoundingClientRect().top);
+      if (cursor.path !== tracks[0].path) {
+        throw new Error('SoundCloud сменил текущий трек во время сборки очереди.');
+      }
+      start = cursor.top;
+      const paths = [cursor.path];
+      while (true) {
+        signal();
+        show(controls, `Проверка Next up · прочитано ${paths.length}`, paths.length, tracks.length);
+        scroller.scrollTop = cursor.top;
+        await delay(45);
+        const next = await until(() => readQueuePage(holder, scroller, cursor), 3000, signal);
+        if (!next) {
+          throw new Error(`SoundCloud не показал продолжение Next up после позиции ${paths.length}.`);
+        }
+        if (!next.length) return paths;
+        paths.push(...next.map(row => row.path));
+        cursor = next.at(-1);
+      }
+    } finally {
+      if (start !== undefined) scroller.scrollTop = start;
+      find('.queue.m-visible .queue__hide')?.click();
+    }
+  }
+
+  async function buildNativeQueue(queue, controls, signal) {
+    find('button.shuffleControl.m-shuffling')?.click();
+    const first = await selectFirst(queue, signal);
+    const remaining = queue.filter(track => track !== first);
+    find('button.repeatControl.m-one')?.click();
+    find('button.repeatControl.m-all')?.click();
+    const order = [first, ...remaining];
+    let actual;
+    for (const pace of [55, 110]) {
+      if (actual) show(controls, 'SoundCloud изменил очередь. Повторно собираю тот же порядок…');
+      const clearedScrollTop = await clearNativeQueue(first, signal);
+      for (const [index, track] of remaining.entries()) {
+        if (index % 10 === 0) {
+          show(controls, `Сборка Next up · ${index + 1} из ${queue.length}`, index + 1, queue.length);
+        }
+        await append(track, pace, signal);
+      }
+      actual = await readNativeQueue(order, controls, signal, clearedScrollTop);
+      if (actual.length === order.length && order.every((track, index) => track.path === actual[index])) break;
+    }
+
+    // SoundCloud can reject individual tracks. Start a verified subsequence,
+    // but never play a stale or reordered queue after both attempts.
+    const positions = new Map(order.map((track, index) => [track.path, index]));
+    let previous = -1;
+    for (const [index, path] of actual.entries()) {
+      const position = positions.get(path);
+      if (position === undefined || position <= previous) {
+        throw new Error(`SoundCloud изменил порядок Next up на позиции ${index + 1} даже после повторной сборки.`);
+      }
+      previous = position;
+    }
+
+    signal();
+    const play = find('.playControls__play');
+    if (!play || currentPath() !== first.path) {
+      throw new Error('Текущий трек изменился во время подготовки. Запустите перемешивание снова.');
+    }
+    if (!play.classList.contains('playing')) play.click();
+    return actual.length;
+  }
+
+  async function run(recentFirst, controls) {
+    if (busy) return;
+    const path = location.pathname;
+    const list = find(listSelector);
+    if (!list) return;
+    const signal = () => {
+      if (location.pathname !== path || !list.isConnected) {
+        throw new Error('Страница плейлиста изменилась.');
+      }
+    };
+
+    busy = true;
+    let building = false;
+    for (const button of controls.buttons) button.disabled = true;
+    try {
+      show(controls, 'Проверяю список треков…');
+      const tracks = await collect(list, controls, signal);
+      const seen = new Set();
+      const queue = createQueue(tracks, recentFirst).filter(track => {
+        if (seen.has(track.path)) return false;
+        seen.add(track.path);
+        return true;
+      });
+      if (!queue.length) throw new Error('В плейлисте нет доступных треков.');
+
+      building = true;
+      show(controls, 'Сборка штатной очереди Next up…', 0, queue.length);
+      const added = await buildNativeQueue(queue, controls, signal);
+      const omitted = tracks.length - queue.length;
+      const rejected = queue.length - added;
+      show(controls, `В очереди ${added} из ${tracks.length} треков.` +
+        (omitted ? ' Пропущены недоступные и повторяющиеся треки.' : '') +
+        (rejected ? ` После двух попыток SoundCloud пропустил ${rejected} из ${queue.length} доступных треков.` : ''));
+    } catch (error) {
+      if (building && list.isConnected && location.pathname === path) pause();
+      show(controls, error.message);
+    } finally {
+      for (const button of controls.buttons) button.disabled = false;
+      busy = false;
+    }
+  }
+
+  mount();
+  // SoundCloud reuses the document during navigation between playlists.
+  const observer = new MutationObserver(mount);
+  observer.observe(document.body, { childList: true, subtree: true });
+})();

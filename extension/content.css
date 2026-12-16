@@ -1,0 +1,65 @@
+.scsf-panel {
+  box-sizing: border-box;
+  margin: 0 0 12px;
+  padding: 12px;
+  border: 1px solid #454047;
+  border-radius: 8px;
+  background: #222024;
+  color: #f7f5f7;
+  font: 13px/1.45 system-ui, sans-serif;
+}
+
+.scsf-panel > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.scsf-panel button {
+  min-height: 34px;
+  padding: 6px 11px;
+  border: 1px solid #5b5560;
+  border-radius: 5px;
+  background: #353037;
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.scsf-panel button:first-child {
+  border-color: #ff774a;
+  background: #ff774a;
+  color: #21140e;
+}
+
+.scsf-panel button:enabled:hover {
+  filter: brightness(1.15);
+}
+
+.scsf-panel button:focus-visible {
+  outline: 2px solid #fff;
+  outline-offset: 2px;
+}
+
+.scsf-panel button:disabled {
+  cursor: wait;
+  opacity: .65;
+}
+
+.scsf-panel p {
+  margin: 8px 0 0;
+}
+
+.scsf-panel p:empty,
+.scsf-panel progress[hidden] {
+  display: none;
+}
+
+.scsf-panel progress {
+  display: block;
+  width: 100%;
+  height: 7px;
+  margin-top: 6px;
+  accent-color: #ff774a;
+}

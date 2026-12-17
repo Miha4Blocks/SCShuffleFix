@@ -16,7 +16,8 @@ function loadContent(runtime) {
 
 function fixture(paths, activeIndex, {
   clearAfter = Infinity, keepHistory = false, ignoreFirstClear = false,
-  variableHeight = false, footerHeight = 0, staleQueueHeight = 0, badgePath, shouldAppend = () => true
+  variableHeight = false, footerHeight = 0, staleQueueHeight = 0, badgePath,
+  needsScrollToResize = false, shouldAppend = () => true
 } = {}) {
   const rowHeight = index => variableHeight && index % 5 === 0 ? 72 : 56;
   const rowTop = index => Array.from({ length: index }, (_, offset) => rowHeight(offset))
@@ -29,13 +30,22 @@ function fixture(paths, activeIndex, {
   let paused = false;
   let scrollTop = rowTop(activeIndex);
   let paintedScrollTop = scrollTop;
+  let resizeAt = Infinity;
   const scroller = {
-    get clientHeight() { return clearCommitted && staleQueueHeight ? 136 : 448; },
+    get clientHeight() {
+      if (needsScrollToResize && elapsed < resizeAt) return 136;
+      return clearCommitted && staleQueueHeight ? 136 : 448;
+    },
     get scrollHeight() {
       return Math.max(this.clientHeight, rowTop(paths.length) + footerHeight, clearCommitted ? staleQueueHeight : 0);
     },
     get scrollTop() { return Math.min(scrollTop, this.scrollHeight - this.clientHeight); },
-    set scrollTop(value) { scrollTop = value; },
+    set scrollTop(value) {
+      scrollTop = value;
+      if (needsScrollToResize && value > 0 && paths.length > 20 && resizeAt === Infinity) {
+        resizeAt = elapsed + 120;
+      }
+    },
     querySelector(selector) {
       return selector === '.queue__itemsHeight' ? holder : holder.querySelector(selector);
     },
@@ -224,6 +234,19 @@ test('retries the same queue when SoundCloud drops several positions on the firs
   assert.equal(added, 60);
   assert.equal(player.clearClicks(), 2);
   assert.equal(player.isPaused(), false);
+});
+
+test('builds a 100-track queue in batches and verifies the regular layout without a full scan', async () => {
+  const player = fixture(['/artist/track-1'], 0, { clearAfter: 80, footerHeight: 80, needsScrollToResize: true });
+  const tracks = Array.from({ length: 100 }, (_, index) => player.playlistTrack(`/artist/track-${index + 1}`));
+  const statuses = [];
+  const status = { set textContent(value) { statuses.push(value); } };
+  const added = await player.buildNativeQueue(tracks, { status, progress: {} }, () => {});
+  assert.equal(added, 100);
+  assert.equal(player.clearClicks(), 1);
+  assert.ok(statuses.includes('Проверка Next up…'));
+  assert.ok(!statuses.some(text => text.includes('прочитано')));
+  assert.ok(player.elapsed() < 800, 'successful queue build should only yield between batches and sampled pages');
 });
 
 test('starts the verified queue and returns its size when a track was rejected twice', async () => {

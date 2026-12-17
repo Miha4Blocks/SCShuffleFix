@@ -63,3 +63,14 @@
   margin-top: 6px;
   accent-color: #ff774a;
 }
+
+body.scsf-preparing .queue.m-visible {
+  opacity: 0 !important;
+  pointer-events: none;
+  transition: none;
+}
+
+#gritter-notice-wrapper .scsf-queue-notice,
+body.scsf-preparing #gritter-notice-wrapper .gritter-item-wrapper:has(.gritter-with-image > p.sc-text-secondary > a[href=""][aria-role="button"]) {
+  display: none !important;
+}

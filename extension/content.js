@@ -6,6 +6,7 @@
   const currentTitle = '.playbackSoundBadge__titleLink';
   const queueScroller = '.queue.m-visible .queue__scrollableInner';
   const queueItem = '.queue__itemWrapper:not(.queue__fallback)';
+  const queueNotice = '.gritter-item-wrapper:has(.gritter-with-image > p.sc-text-secondary > a[href=""][aria-role="button"])';
   const nativeQueueRowHeight = 56;
   const playlistPattern = /^\/[^/]+\/sets\/[^/]+(?:\/s-[^/]+)?\/?$/;
   const find = (selector, root = document) => root.querySelector(selector);
@@ -22,9 +23,9 @@
   }
 
   function mount() {
+    if (panel?.isConnected && page === location.pathname) return;
     const list = playlistPattern.test(location.pathname) && find(listSelector);
     if (!list || !find(rowSelector, list)) return;
-    if (panel?.isConnected && page === location.pathname) return;
     panel?.remove();
     page = location.pathname;
     panel = document.createElement('section');
@@ -48,15 +49,15 @@
     recent.onclick = () => run(true, controls);
   }
 
-  async function until(read, timeout, signal) {
+  async function until(read, timeout, signal, pollInterval = 45) {
     const deadline = Date.now() + timeout;
-    do {
+    while (true) {
       signal();
       const value = read();
       if (value) return value;
-      await delay(45);
-    } while (Date.now() < deadline);
-    return null;
+      if (Date.now() >= deadline) return null;
+      await delay(pollInterval);
+    }
   }
 
   function show(controls, text, count, total) {
@@ -212,7 +213,7 @@
     }
   }
 
-  async function append(track, pace, signal) {
+  async function append(track, signal) {
     signal();
     let add = find('.trackItem .addToNextUp', track.row);
     if (!add) {
@@ -223,11 +224,10 @@
       const existing = new Set(document.querySelectorAll(inlineAdd));
       more.click();
       add = await until(() => [...document.querySelectorAll(inlineAdd)]
-        .find(button => !existing.has(button)), 1300, signal);
+        .find(button => !existing.has(button)), 1300, signal, 16);
       if (!add) throw new Error(`В меню трека «${track.title}» нет пункта Next up.`);
     }
     add.click();
-    await delay(pace);
   }
 
   function readQueueRow(item, origin) {
@@ -260,6 +260,60 @@
     return null;
   }
 
+  async function checkQueueLayout(tracks, holder, scroller, first, signal) {
+    const height = first.bottom - first.top;
+    if (height <= 0) return false;
+    if (tracks.length > 20 && scroller.clientHeight < height * 4) {
+      // The pane can still use the height of the old one-row queue until its first scroll.
+      scroller.scrollTop = first.top + height;
+      await until(() => scroller.clientHeight >= height * 4, 2000, signal, 16);
+    }
+    const pageSize = Math.max(1, Math.floor(scroller.clientHeight / height) - 1);
+    if (!Number.isFinite(pageSize) || scroller.clientHeight < height) return false;
+
+    const expectedEnd = first.top + height * tracks.length;
+    const totalHeight = holder.getBoundingClientRect().height;
+    if (expectedEnd > totalHeight + 1 || totalHeight - expectedEnd > height * 2) return false;
+
+    // Native rows share a fixed slot height. Check the starting block, a
+    // middle page and the end. Any irregular layout uses the full DOM scan.
+    const prefix = Math.min(20, tracks.length);
+    const ranges = [];
+    for (let offset = 0; offset < prefix; offset += pageSize) {
+      ranges.push([offset, Math.min(offset + pageSize, prefix)]);
+    }
+    if (prefix < tracks.length) {
+      const middle = Math.floor(tracks.length / 2);
+      ranges.push([middle, Math.min(middle + pageSize, tracks.length)]);
+    }
+    ranges.push([Math.max(prefix, tracks.length - pageSize), tracks.length]);
+
+    for (const [from, to] of ranges) {
+      if (from === to) continue;
+      scroller.scrollTop = first.top + from * height;
+      const matched = await until(() => {
+        const bounds = holder.getBoundingClientRect();
+        const rows = new Map(Array.from(holder.querySelectorAll(queueItem), item => {
+          const row = readQueueRow(item, bounds.top);
+          return [Math.round((row.top - first.top) / height), row];
+        }));
+        const matches = tracks.slice(from, to).every((track, offset) => {
+          const row = rows.get(from + offset);
+          return row?.path === track.path &&
+            Math.abs(row.top - first.top - (from + offset) * height) < 1;
+        });
+        if (!matches || to !== tracks.length) return matches;
+        const last = rows.get(to - 1);
+        const footer = find('.queue__fallback', holder)?.getBoundingClientRect();
+        return Math.abs(last.bottom - bounds.height) < 1 ||
+          (footer && Math.abs(footer.top - bounds.top - last.bottom) < 1 &&
+            Math.abs(footer.bottom - bounds.bottom) < 1);
+      }, 1600, signal, 16);
+      if (!matched) return false;
+    }
+    return true;
+  }
+
   async function readNativeQueue(tracks, controls, signal, clearedScrollTop) {
     openNativeQueue();
     let scroller;
@@ -276,6 +330,8 @@
       let cursor = readQueueRow(active, holder.getBoundingClientRect().top);
       start = cursor.top;
       const paths = [tracks[0].path];
+      show(controls, 'Проверка Next up…', 0, tracks.length);
+      if (await checkQueueLayout(tracks, holder, scroller, cursor, signal)) return tracks.map(track => track.path);
       while (true) {
         signal();
         show(controls, `Проверка Next up · прочитано ${paths.length}`, paths.length, tracks.length);
@@ -303,16 +359,20 @@
     find('button.repeatControl.m-all')?.click();
     const order = [first, ...remaining];
     let actual;
-    for (const pace of [55, 110]) {
-      const label = actual ? 'Повторная сборка Next up' : 'Сборка Next up';
+    for (const retry of [false, true]) {
+      const label = retry ? 'Повторная сборка Next up' : 'Сборка Next up';
       show(controls, `${label}…`);
       const clearedScrollTop = await clearNativeQueue(first, signal);
       for (const [index, track] of remaining.entries()) {
         if (index % 10 === 0) {
           show(controls, `${label} · ${index + 1} из ${queue.length}`, index + 1, queue.length);
         }
-        await append(track, pace, signal);
+        await append(track, signal);
+        // The native click is synchronous. Yield between batches to let
+        // SoundCloud paint, and pace individual clicks only on recovery.
+        if (retry || (index + 1) % 8 === 0) await delay(retry ? 55 : 0);
       }
+      await delay(0);
       actual = await readNativeQueue(order, controls, signal, clearedScrollTop);
       if (actual.length === order.length && order.every((track, index) => track.path === actual[index])) break;
     }
@@ -364,6 +424,7 @@
       if (!queue.length) throw new Error('В плейлисте нет доступных треков.');
 
       building = true;
+      document.body.classList.add('scsf-preparing');
       show(controls, 'Сборка штатной очереди Next up…', 0, queue.length);
       const added = await buildNativeQueue(queue, controls, signal);
       const omitted = tracks.length - queue.length;
@@ -375,6 +436,13 @@
       if (building && list.isConnected && location.pathname === path) pause();
       show(controls, error.message);
     } finally {
+      if (building) {
+        const notices = find('#gritter-notice-wrapper');
+        for (const notice of notices?.querySelectorAll(queueNotice) ?? []) {
+          notice.classList.add('scsf-queue-notice');
+        }
+        document.body.classList.remove('scsf-preparing');
+      }
       for (const button of controls.buttons) button.disabled = false;
       busy = false;
     }

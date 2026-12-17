@@ -1,7 +1,17 @@
 (() => {
   const { createQueue } = globalThis.scShuffleQueue;
-  const listSelector = '.listenDetails__trackList .trackList__list';
-  const rowSelector = '.trackList__item';
+  const playlist = {
+    list: '.listenDetails__trackList .trackList__list',
+    row: '.trackList__item',
+    title: '.trackItem__trackTitle',
+    readyPlay: '.trackItem.m-playable .playButton'
+  };
+  const likes = {
+    list: '.collectionSection__list :is(.badgeList, .soundList).lazyLoadingList > .lazyLoadingList__list',
+    row: '.badgeList__item, .soundList__item',
+    title: 'a.playableTile__mainHeading, a.soundTitle__title',
+    readyPlay: '.playButton'
+  };
   const inlineAdd = '.moreActions__button.addToNextUp';
   const currentTitle = '.playbackSoundBadge__titleLink';
   const queueScroller = '.queue.m-visible .queue__scrollableInner';
@@ -13,6 +23,7 @@
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
   let busy = false;
   let panel;
+  let mountedList;
   let page;
 
   function make(tag, label, parent) {
@@ -23,11 +34,15 @@
   }
 
   function mount() {
-    if (panel?.isConnected && page === location.pathname) return;
-    const list = playlistPattern.test(location.pathname) && find(listSelector);
-    if (!list || !find(rowSelector, list)) return;
+    if (panel?.isConnected && mountedList?.isConnected && page === location.pathname) return;
+    const source = /^\/you\/likes\/?$/.test(location.pathname) ? likes :
+      playlistPattern.test(location.pathname) ? playlist : null;
+    if (!source) return;
+    const list = find(source.list);
+    if (!list || !find(source.row, list)) return;
     panel?.remove();
     page = location.pathname;
+    mountedList = list;
     panel = document.createElement('section');
     panel.className = 'scsf-panel';
     panel.setAttribute('aria-label', 'ScSF');
@@ -37,10 +52,11 @@
     toolbar.className = 'scsf-toolbar';
     const buttons = make('div', '', toolbar);
     buttons.className = 'scsf-buttons';
-    const all = make('button', 'Перемешать весь плейлист', buttons);
-    const recent = make('button', 'Сначала последние 20', buttons);
+    const all = make('button', source === likes ? 'Перемешать лайки' : 'Перемешать весь плейлист', buttons);
+    const recent = make('button', source === likes ? 'Сначала 20 новых лайков' : 'Сначала последние 20', buttons);
     all.type = recent.type = 'button';
-    recent.title = 'Перемешать последние 20 позиций, затем остальные треки';
+    recent.title = source === likes ? 'Перемешать 20 последних лайков, затем остальные треки' :
+      'Перемешать последние 20 позиций, затем остальные треки';
     const skipped = make('details', '', toolbar);
     skipped.className = 'scsf-skipped';
     const skippedSummary = make('summary', 'Пропущено: 0', skipped);
@@ -53,8 +69,8 @@
     progress.hidden = true;
     const controls = { buttons: [all, recent], status, progress, skipped, skippedSummary, skippedList };
     showSkipped(controls, []);
-    all.onclick = () => run(false, controls);
-    recent.onclick = () => run(true, controls);
+    all.onclick = () => run(false, controls, source);
+    recent.onclick = () => run(true, controls, source);
   }
 
   async function until(read, timeout, signal, pollInterval = 45) {
@@ -92,20 +108,21 @@
     }
   }
 
-  function readRows(list) {
-    return Array.from(list.querySelectorAll(rowSelector), (row, index) => {
-      const title = find('.trackItem__trackTitle', row);
+  function readRows(list, source) {
+    return Array.from(list.querySelectorAll(source.row), (row, index) => {
+      const title = find(source.title, row);
       const path = trackPath(title);
       const unavailable = Boolean(find(
-        '.trackItem.m-disabled, .trackItem__play .playButton:is(.sc-button-disabled, [disabled], [aria-disabled="true"])',
+        '.trackItem.m-disabled, .playableTile.m-disabled, .playButton:is(.sc-button-disabled, [disabled], [aria-disabled="true"])',
         row
       ));
-      const playable = Boolean(path && !unavailable && find('.trackItem.m-playable .playButton', row));
+      const playable = Boolean(path && !unavailable && find(source.readyPlay, row));
       return {
         row,
         position: index + 1,
         title: title?.textContent.trim() ||
-          find('.trackItem__image [aria-label]', row)?.getAttribute('aria-label') || `Трек №${index + 1}`,
+          find('.trackItem__image [aria-label], .playableTile__artworkLink [aria-label]', row)
+            ?.getAttribute('aria-label') || `Трек №${index + 1}`,
         path,
         playable,
         pending: !playable && !unavailable
@@ -118,32 +135,65 @@
     return link?.pathname.replace(/(^\/[^/]+\/[^/]+)\/s-[^/]+\/?$/, '$1').replace(/\/$/, '');
   }
 
-  async function collect(list, controls, signal) {
-    const counter = find('.genericTrackCount__title');
-    const total = Number(counter?.textContent.replace(/[^0-9]/g, ''));
-    if (!Number.isSafeInteger(total) || total < 1) {
+  function firstCandidates(tracks, recentFirst, source, total) {
+    let candidates = tracks;
+    if (recentFirst) {
+      candidates = source === likes ? tracks.slice(0, 20) : tracks.slice(Math.max(0, total - 20));
+    }
+    return createQueue(candidates, false);
+  }
+
+  function trimLikesGridPadding(list, tracks) {
+    if (!tracks.length || !list.parentElement.matches?.('.badgeList')) return tracks;
+    const top = tracks[0].row.offsetTop;
+    const nextRow = tracks.findIndex(track => track.row.offsetTop !== top);
+    const columns = nextRow < 0 ? tracks.length : nextRow;
+    if (columns < 2 || tracks.length % columns !== 0) return tracks;
+
+    // At the end of Likes, SoundCloud pads the last grid row with empty tiles.
+    let end = tracks.length;
+    while (end > 0 && tracks[end - 1].pending &&
+           tracks[end - 1].row.firstElementChild?.classList.contains('audibleTilePlaceholder')) end--;
+    const padding = tracks.length - end;
+    return padding > 0 && padding < columns && !tracks[end - 1].pending ? tracks.slice(0, end) : tracks;
+  }
+
+  async function collect(list, controls, signal, source = playlist, onRows = () => {}) {
+    const likedTracks = source === likes;
+    const counter = likedTracks ? null : find('.genericTrackCount__title');
+    let total = likedTracks ? null : Number(counter?.textContent.replace(/[^0-9]/g, ''));
+    if (!likedTracks && (!Number.isSafeInteger(total) || total < 1)) {
       throw new Error('SoundCloud не показал число треков. Обновите страницу и попробуйте снова.');
     }
 
     const scrollX = window.scrollX;
     const scrollY = window.scrollY;
     try {
-      let tracks = readRows(list);
-      while (tracks.length < total) {
+      let tracks = readRows(list, source);
+      onRows(tracks, total);
+      const loader = () => find('.loading', likedTracks ? list.parentElement : list.closest('.trackList'));
+      while (likedTracks ? loader() : tracks.length < total) {
         signal();
         const loaded = tracks.length;
-        show(controls, `Загрузка плейлиста · ${loaded} из ${total}`, loaded, total);
-        const container = list.closest('.trackList');
-        const trigger = find('.loading', container) ?? tracks.at(-1)?.row ?? list;
+        if (likedTracks) show(controls, `Загрузка лайков · ${loaded} треков`);
+        else show(controls, `Загрузка плейлиста · ${loaded} из ${total}`, loaded, total);
+        const trigger = loader() ?? tracks.at(-1)?.row ?? list;
         trigger.scrollIntoView({ block: 'center', behavior: 'instant' });
         const extended = await until(() => {
-          const current = list.querySelectorAll(rowSelector).length;
-          return current > loaded && readRows(list);
+          const current = list.querySelectorAll(source.row).length;
+          return (current > loaded || (likedTracks && !loader())) && readRows(list, source);
         }, 12_000, signal);
-        if (!extended) break;
+        if (!extended) {
+          if (likedTracks) {
+            throw new Error(`SoundCloud остановил загрузку лайков на ${loaded} треках. Попробуйте снова.`);
+          }
+          break;
+        }
         tracks = extended;
+        onRows(tracks, total);
       }
 
+      if (likedTracks) total = tracks.length;
       // Some rows omit their displayed number. The list itself preserves playlist order.
       if (tracks.length !== total) {
         throw new Error(`Счётчик SoundCloud показывает ${total} треков, а загружено ${tracks.length} строк. Обновите страницу и попробуйте снова.`);
@@ -153,20 +203,49 @@
       // A matching row count alone does not mean the playlist is ready to shuffle.
       let ready = tracks.filter(track => !track.pending).length;
       if (ready < total) {
+        const metadataDeadline = Date.now() + 12_000;
         show(controls, `Загрузка данных треков · ${ready} из ${total}`, ready, total);
-        await until(() => {
-          const current = readRows(list);
+        const checkMetadata = () => {
+          const current = readRows(list, source);
           if (current.length !== total) return false;
           tracks = current;
           const loaded = tracks.filter(track => !track.pending).length;
           if (loaded !== ready) {
             ready = loaded;
             show(controls, `Загрузка данных треков · ${ready} из ${total}`, ready, total);
+            onRows(tracks, total);
           }
           return ready === total;
-        }, 12_000, signal, 120);
+        };
+        if (!(await until(checkMetadata, 1800, signal, 120))) {
+          // Revisit stalled cards so SoundCloud can load them when they enter the viewport.
+          const positions = tracks.filter(track => track.pending).map(track => track.position);
+          const first = tracks[positions[0] - 1];
+          const bounds = first.row.getBoundingClientRect?.();
+          if (bounds && bounds.top >= 0 && bounds.bottom <= window.innerHeight && total > 1) {
+            const otherEnd = first.position <= total / 2 ? tracks.at(-1) : tracks[0];
+            otherEnd.row.scrollIntoView({ block: 'center', behavior: 'instant' });
+            await delay(120);
+          }
+          const deadline = Math.min(metadataDeadline, Date.now() + 4000);
+          for (const position of positions) {
+            signal();
+            if (Date.now() >= deadline || checkMetadata()) break;
+            const track = tracks[position - 1];
+            if (!track.pending) continue;
+            const bounds = track.row.getBoundingClientRect?.();
+            if (bounds && bounds.top >= 0 && bounds.bottom <= window.innerHeight) continue;
+            if (!track.row.scrollIntoView) continue;
+            track.row.scrollIntoView({ block: 'center', behavior: 'instant' });
+            await delay(120);
+          }
+          const realRows = likedTracks ? trimLikesGridPadding(list, tracks) : tracks;
+          const onlyGridPadding = realRows.length < tracks.length && realRows.every(track => !track.pending);
+          const timeLeft = Math.max(0, metadataDeadline - Date.now());
+          await until(checkMetadata, onlyGridPadding ? Math.min(timeLeft, 2400) : timeLeft, signal, 120);
+        }
       }
-      return tracks;
+      return likedTracks ? trimLikesGridPadding(list, tracks) : tracks;
     } finally {
       if (list.isConnected) window.scrollTo({ left: scrollX, top: scrollY, behavior: 'instant' });
     }
@@ -180,7 +259,7 @@
     for (const [index, track] of queue.slice(0, 5).entries()) {
       signal();
       const current = currentPath() === track.path;
-      const play = current ? find('.playControls__play') : find('.trackItem__play .playButton', track.row);
+      const play = current ? find('.playControls__play') : find('.playButton', track.row);
       if (play) {
         if (!current || !play.classList.contains('playing')) play.click();
         const playing = await until(() => currentPath() === track.path &&
@@ -267,9 +346,9 @@
 
   async function append(track, signal) {
     signal();
-    let add = find('.trackItem .addToNextUp', track.row);
+    let add = find('.addToNextUp', track.row);
     if (!add) {
-      const more = find('.trackItem .sc-button-more', track.row);
+      const more = find('.sc-button-more', track.row);
       if (!more || !track.row.isConnected) return;
       const existing = new Set(document.querySelectorAll(inlineAdd));
       more.click();
@@ -400,11 +479,15 @@
     }
   }
 
-  async function buildNativeQueue(queue, controls, signal, skipped = []) {
+  function disableNativeModes() {
     find('button.shuffleControl.m-shuffling')?.click();
     find('button.repeatControl.m-one')?.click();
     find('button.repeatControl.m-all')?.click();
-    const order = queue.slice(await startFirst(queue, signal, skipped));
+  }
+
+  async function buildNativeQueue(queue, controls, signal, skipped = [], alreadyStarted = false) {
+    disableNativeModes();
+    const order = alreadyStarted ? queue : queue.slice(await startFirst(queue, signal, skipped));
     const [first, ...remaining] = order;
     const dispatched = new Set([first.path]);
     const checkPlayback = () => {
@@ -455,26 +538,41 @@
     return actual.length;
   }
 
-  async function run(recentFirst, controls) {
+  async function run(recentFirst, controls, source) {
     if (busy) return;
     const path = location.pathname;
-    const list = find(listSelector);
+    const list = find(source.list);
     if (!list) return;
+    const filter = source === likes ? find('.collectionSection input') : null;
+    const filterValue = filter?.value;
+    let active = true;
     const signal = () => {
-      if (location.pathname !== path || !list.isConnected) {
-        throw new Error('Страница плейлиста изменилась.');
+      if (!active || location.pathname !== path || !list.isConnected) {
+        throw new Error('Страница со списком треков изменилась.');
       }
+      if (filter?.value !== filterValue) throw new Error('Фильтр лайков изменился. Запустите перемешивание снова.');
     };
 
     busy = true;
     let building = false;
+    let opening;
     const skipped = [];
     controls.skipped.open = false;
     showSkipped(controls, skipped);
     for (const button of controls.buttons) button.disabled = true;
     try {
       show(controls, 'Проверяю список треков…');
-      const tracks = await collect(list, controls, signal);
+      const tracks = await collect(list, controls, signal, source, (loaded, total) => {
+        if (opening) return;
+        const candidates = firstCandidates(loaded, recentFirst, source, total);
+        if (!candidates.length) return;
+        building = true;
+        document.body.classList.add('scsf-preparing');
+        disableNativeModes();
+        opening = startFirst(candidates, signal, []).then(index => candidates[index], () => undefined);
+      });
+      const started = await opening;
+      signal();
       for (const track of tracks) {
         if (!track.playable) {
           skipped.push({
@@ -484,7 +582,9 @@
         }
       }
       const seen = new Set();
-      const queue = createQueue(tracks, recentFirst).filter(track => {
+      // The Likes grid displays newest first; playlists add new tracks at the end.
+      const orderedTracks = source === likes && recentFirst ? tracks.slice().reverse() : tracks;
+      const queue = createQueue(orderedTracks, recentFirst).filter(track => {
         if (seen.has(track.path)) {
           skipped.push({ track, reason: 'Повтор в плейлисте' });
           return false;
@@ -492,17 +592,20 @@
         seen.add(track.path);
         return true;
       });
+      const firstIndex = started ? queue.findIndex(track => track.path === started.path) : -1;
+      if (firstIndex > 0) queue.unshift(...queue.splice(firstIndex, 1));
       showSkipped(controls, skipped);
-      if (!queue.length) throw new Error('В плейлисте нет доступных треков.');
+      if (!queue.length) throw new Error('В списке нет доступных треков.');
 
       building = true;
       document.body.classList.add('scsf-preparing');
       show(controls, 'Сборка штатной очереди Next up…', 0, queue.length);
-      const added = await buildNativeQueue(queue, controls, signal, skipped);
+      const added = await buildNativeQueue(queue, controls, signal, skipped, firstIndex >= 0);
       show(controls, `В очереди ${added} из ${tracks.length} треков.`);
     } catch (error) {
       show(controls, error.message);
     } finally {
+      active = false;
       showSkipped(controls, skipped);
       if (building) {
         const notices = find('#gritter-notice-wrapper');

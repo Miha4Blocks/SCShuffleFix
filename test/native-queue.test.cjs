@@ -10,14 +10,15 @@ const activeSelector = '.queueItemView.m-active';
 
 function loadContent(runtime) {
   vm.runInContext(source.replace(/^  mount\(\);[\s\S]*$/m,
-    '  globalThis.testQueue = { collect, clearNativeQueue, readNativeQueue, buildNativeQueue };\n})();'), runtime);
+    '  globalThis.testQueue = { collect, clearNativeQueue, readNativeQueue, buildNativeQueue, showSkipped };\n})();'), runtime);
   return runtime.testQueue;
 }
 
 function fixture(paths, activeIndex, {
   clearAfter = Infinity, keepHistory = false, ignoreFirstClear = false,
   variableHeight = false, footerHeight = 0, staleQueueHeight = 0, badgePath,
-  needsScrollToResize = false, shouldAppend = () => true
+  needsScrollToResize = false, initiallyPaused = false, advanceOnAppend = false,
+  pauseOnAppend = false, shouldAppend = () => true
 } = {}) {
   const rowHeight = index => variableHeight && index % 5 === 0 ? 72 : 56;
   const rowTop = index => Array.from({ length: index }, (_, offset) => rowHeight(offset))
@@ -27,7 +28,8 @@ function fixture(paths, activeIndex, {
   let clearedAt = Infinity;
   let clearClicks = 0;
   let clearCommitted = false;
-  let paused = false;
+  let paused = initiallyPaused;
+  const appendPlayback = [];
   let scrollTop = rowTop(activeIndex);
   let paintedScrollTop = scrollTop;
   let resizeAt = Infinity;
@@ -129,16 +131,26 @@ function fixture(paths, activeIndex, {
     path: pathname,
     row: {
       querySelector(selector) {
-        if (selector === '.trackItem__play .playButton') return {};
+        if (selector === '.trackItem__play .playButton') {
+          return { click() { paths.push(pathname); activeIndex = paths.length - 1; paused = false; } };
+        }
         if (selector === '.trackItem .addToNextUp') {
-          return { click() { if (shouldAppend(pathname, clearClicks)) paths.push(pathname); } };
+          return {
+            click() {
+              appendPlayback.push(!paused);
+              if (!shouldAppend(pathname, clearClicks)) return;
+              paths.push(pathname);
+              if (advanceOnAppend && appendPlayback.length === 1) activeIndex = paths.length - 1;
+              if (pauseOnAppend) paused = true;
+            }
+          };
         }
       }
     }
   });
   return {
     ...loadContent(runtime), playlistTrack, isPaused: () => paused,
-    elapsed: () => elapsed, clearClicks: () => clearClicks
+    elapsed: () => elapsed, clearClicks: () => clearClicks, appendPlayback
   };
 }
 
@@ -174,7 +186,7 @@ test('waits for delayed Clear before building the new queue', async () => {
   const player = fixture(['/artist/history', '/artist/first', '/artist/old-next'], 1, { clearAfter: 450 });
   await player.clearNativeQueue({ path: '/artist/first' }, () => {});
   assert.ok(player.elapsed() >= 450);
-  assert.ok(player.isPaused());
+  assert.equal(player.isPaused(), false);
 });
 
 test('a second shuffle can clear upcoming tracks while keeping a long playback history', async () => {
@@ -186,7 +198,7 @@ test('a second shuffle can clear upcoming tracks while keeping a long playback h
   });
   await player.clearNativeQueue({ path: '/artist/first' }, () => {});
   assert.equal(player.clearClicks(), 2);
-  assert.ok(player.isPaused());
+  assert.equal(player.isPaused(), false);
 });
 
 test('clear still fails when a previous upcoming track stays in the queue', async () => {
@@ -255,8 +267,57 @@ test('starts the verified queue and returns its size when a track was rejected t
     shouldAppend: path => path !== '/artist/rejected'
   });
   const tracks = ['/artist/first', '/artist/rejected', '/artist/last'].map(player.playlistTrack);
-  const added = await player.buildNativeQueue(tracks, { status: {}, progress: {} }, () => {});
+  const skipped = [];
+  const added = await player.buildNativeQueue(tracks, { status: {}, progress: {} }, () => {}, skipped);
   assert.equal(added, 2);
   assert.equal(player.clearClicks(), 2);
   assert.equal(player.isPaused(), false);
+  assert.deepEqual(skipped.map(entry => entry.track.path), ['/artist/rejected']);
+  assert.equal(skipped[0].reason, 'SoundCloud не добавил в Next up');
+});
+
+test('starts the first shuffled track before adding even when the previous track was paused', async () => {
+  const player = fixture(['/artist/old'], 0, { clearAfter: 80, initiallyPaused: true });
+  const tracks = ['/artist/first', '/artist/next', '/artist/last'].map(player.playlistTrack);
+  assert.equal(await player.buildNativeQueue(tracks, { status: {}, progress: {} }, () => {}), 3);
+  assert.deepEqual(player.appendPlayback, [true, true]);
+});
+
+test('continues building if SoundCloud advances to the next dispatched track', async () => {
+  const player = fixture(['/artist/first'], 0, { clearAfter: 80, advanceOnAppend: true });
+  const tracks = ['/artist/first', '/artist/next', '/artist/last'].map(player.playlistTrack);
+  assert.equal(await player.buildNativeQueue(tracks, { status: {}, progress: {} }, () => {}), 3);
+  assert.equal(player.clearClicks(), 1);
+});
+
+test('does not resume playback if the listener pauses during queue building', async () => {
+  const player = fixture(['/artist/first'], 0, { clearAfter: 80, pauseOnAppend: true });
+  const tracks = ['/artist/first', '/artist/next'].map(player.playlistTrack);
+  assert.equal(await player.buildNativeQueue(tracks, { status: {}, progress: {} }, () => {}), 2);
+  assert.equal(player.isPaused(), true);
+});
+
+test('shows skipped tracks and their reasons in playlist order, and clears old results', () => {
+  function element() {
+    return {
+      children: [],
+      append(child) { this.children.push(child); },
+      replaceChildren() { this.children.length = 0; }
+    };
+  }
+  const runtime = vm.createContext({ scShuffleQueue: {}, document: { createElement: element } });
+  const { showSkipped } = loadContent(runtime);
+  const controls = { skippedSummary: element(), skippedList: element() };
+  showSkipped(controls, [
+    { track: { position: 9, title: 'Повторный трек' }, reason: 'Повтор в плейлисте' },
+    { track: { position: 2, title: 'Недоступный трек' }, reason: 'Недоступен для воспроизведения' }
+  ]);
+  assert.equal(controls.skippedSummary.textContent, 'Пропущено: 2');
+  assert.deepEqual(controls.skippedList.children.map(item => item.children.map(child => child.textContent)), [
+    ['Недоступный трек', 'Недоступен для воспроизведения'],
+    ['Повторный трек', 'Повтор в плейлисте']
+  ]);
+  showSkipped(controls, []);
+  assert.equal(controls.skippedSummary.textContent, 'Пропущено: 0');
+  assert.equal(controls.skippedList.children[0].textContent, 'Нет пропущенных треков');
 });

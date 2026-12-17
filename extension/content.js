@@ -95,13 +95,20 @@
   function readRows(list) {
     return Array.from(list.querySelectorAll(rowSelector), (row, index) => {
       const title = find('.trackItem__trackTitle', row);
+      const path = trackPath(title);
+      const unavailable = Boolean(find(
+        '.trackItem.m-disabled, .trackItem__play .playButton:is(.sc-button-disabled, [disabled], [aria-disabled="true"])',
+        row
+      ));
+      const playable = Boolean(path && !unavailable && find('.trackItem.m-playable .playButton', row));
       return {
         row,
         position: index + 1,
         title: title?.textContent.trim() ||
           find('.trackItem__image [aria-label]', row)?.getAttribute('aria-label') || `Трек №${index + 1}`,
-        path: trackPath(title),
-        playable: Boolean(title?.pathname && find('.trackItem.m-playable .playButton', row))
+        path,
+        playable,
+        pending: !playable && !unavailable
       };
     });
   }
@@ -140,6 +147,24 @@
       // Some rows omit their displayed number. The list itself preserves playlist order.
       if (tracks.length !== total) {
         throw new Error(`Счётчик SoundCloud показывает ${total} треков, а загружено ${tracks.length} строк. Обновите страницу и попробуйте снова.`);
+      }
+
+      // The playlist inserts empty rows before the track data and controls arrive.
+      // A matching row count alone does not mean the playlist is ready to shuffle.
+      let ready = tracks.filter(track => !track.pending).length;
+      if (ready < total) {
+        show(controls, `Загрузка данных треков · ${ready} из ${total}`, ready, total);
+        await until(() => {
+          const current = readRows(list);
+          if (current.length !== total) return false;
+          tracks = current;
+          const loaded = tracks.filter(track => !track.pending).length;
+          if (loaded !== ready) {
+            ready = loaded;
+            show(controls, `Загрузка данных треков · ${ready} из ${total}`, ready, total);
+          }
+          return ready === total;
+        }, 12_000, signal, 120);
       }
       return tracks;
     } finally {
@@ -451,7 +476,12 @@
       show(controls, 'Проверяю список треков…');
       const tracks = await collect(list, controls, signal);
       for (const track of tracks) {
-        if (!track.playable) skipped.push({ track, reason: 'Недоступен для воспроизведения' });
+        if (!track.playable) {
+          skipped.push({
+            track,
+            reason: track.pending ? 'SoundCloud не загрузил данные трека' : 'Недоступен для воспроизведения'
+          });
+        }
       }
       const seen = new Set();
       const queue = createQueue(tracks, recentFirst).filter(track => {

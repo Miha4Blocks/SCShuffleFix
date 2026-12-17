@@ -182,6 +182,55 @@ test('collects 359 unnumbered playlist rows and still rejects a missing row', as
   await assert.rejects(collect(list, controls, () => {}), /359.*358/);
 });
 
+test('waits for 79 cold-start placeholders before building the first queue', async () => {
+  let elapsed = 0;
+  const rows = Array.from({ length: 359 }, (_, index) => ({
+    querySelector(selector) {
+      const loaded = index < 280 || elapsed >= 600 + (index - 280) * 38;
+      if (!loaded) return null;
+      if (selector === '.trackItem__trackTitle') {
+        return { pathname: `/artist/track-${index + 1}`, textContent: `Track ${index + 1}` };
+      }
+      if (selector === '.trackItem.m-playable .playButton') return index === 11 ? null : {};
+      if (selector.startsWith('.trackItem.m-disabled')) return index === 11 ? {} : null;
+      return null;
+    }
+  }));
+  const list = { querySelectorAll: () => rows };
+  const runtime = vm.createContext({
+    scShuffleQueue: {},
+    document: { querySelector: () => ({ textContent: '359' }) },
+    window: {},
+    Date: { now: () => elapsed },
+    setTimeout(callback, ms) { elapsed += ms; callback(); }
+  });
+  const { collect } = loadContent(runtime);
+  const tracks = await collect(list, { status: {}, progress: {} }, () => {});
+
+  assert.equal(tracks.filter(track => track.playable).length, 358);
+  assert.equal(tracks.filter(track => track.pending).length, 0);
+  assert.equal(tracks[11].playable, false);
+  assert.equal(tracks.at(-1).title, 'Track 359');
+  assert.ok(elapsed >= 600 + 78 * 38 && elapsed < 4000);
+});
+
+test('a placeholder which never gets data stays pending after the bounded wait', async () => {
+  let elapsed = 0;
+  const list = { querySelectorAll: () => [{ querySelector: () => null }] };
+  const runtime = vm.createContext({
+    scShuffleQueue: {},
+    document: { querySelector: () => ({ textContent: '1' }) },
+    window: {},
+    Date: { now: () => elapsed },
+    setTimeout(callback, ms) { elapsed += ms; callback(); }
+  });
+  const { collect } = loadContent(runtime);
+  const [track] = await collect(list, { status: {}, progress: {} }, () => {});
+  assert.equal(track.playable, false);
+  assert.equal(track.pending, true);
+  assert.equal(elapsed, 12_000);
+});
+
 test('waits for delayed Clear before building the new queue', async () => {
   const player = fixture(['/artist/history', '/artist/first', '/artist/old-next'], 1, { clearAfter: 450 });
   await player.clearNativeQueue({ path: '/artist/first' }, () => {});
